@@ -529,6 +529,103 @@ def test_a_python_outside_the_code_folder_is_never_given_away(unit, monkeypatch)
     assert all(unit.app in path.parents for path, *_ in chowns)
 
 
+# --- the settings file ----------------------------------------------------------------------
+# A package never carries a .env: its secrets belong to the unit. A unit that has none gets one with a
+# JWT_SECRET of its own (every other setting has a default in the controller's code).
+
+def without_settings(unit) -> None:
+    (unit.app / ".env").unlink()
+
+
+def secret_in(text: str) -> str:
+    lines = [line for line in text.splitlines() if line and not line.startswith("#")]
+    return dict(line.split("=", 1) for line in lines)["JWT_SECRET"]
+
+
+def test_a_unit_with_no_settings_file_gets_one_with_a_secret_of_its_own(unit):
+    make_fresh(unit)
+    without_settings(unit)
+
+    result = unit.installer().install(unit.package())
+
+    assert result.state == "done"
+    secret = secret_in(unit.text(".env"))
+    assert len(secret) == 64 and int(secret, 16) >= 0  # 256 random bits, as hex
+    assert secret != "changeme" and "changeme" not in unit.text(".env")
+    if os.name == "posix":
+        assert (unit.app / ".env").stat().st_mode & 0o777 == 0o600  # private to the login user
+
+
+def test_two_units_never_get_the_same_secret(tmp_path):
+    secrets_made = []
+    for name in ("a", "b"):
+        (tmp_path / name).mkdir()
+        unit = Fixture(tmp_path / name)
+        make_fresh(unit)
+        without_settings(unit)
+        unit.installer().install(unit.package())
+        secrets_made.append(secret_in(unit.text(".env")))
+
+    assert secrets_made[0] != secrets_made[1]
+
+
+@pytest.mark.parametrize("existing", ["SECRET=keep-me\n", ""], ids=["with settings", "empty"])
+def test_a_settings_file_that_exists_is_never_touched_even_if_empty(unit, existing):
+    (unit.app / ".env").write_text(existing)
+
+    unit.installer().install(unit.package())
+
+    assert unit.text(".env") == existing
+
+
+def test_the_new_code_is_checked_with_the_settings_the_unit_will_have(unit):
+    make_fresh(unit)
+    without_settings(unit)
+    seen = {}
+
+    def run(argv, **kwargs):
+        if argv[1:2] == ["-c"]:
+            seen["env"] = (Path(kwargs["cwd"]) / ".env").read_text()
+        return 0, ""
+
+    unit.run = run
+    unit.installer().install(unit.package())
+
+    assert secret_in(seen["env"]) == secret_in(unit.text(".env"))
+
+
+def test_a_refused_update_does_not_leave_a_settings_file_behind(unit):
+    make_fresh(unit)
+    without_settings(unit)
+    unit.fail = lambda argv, kwargs: argv[1:2] == ["-c"]  # the new code does not load
+
+    result = unit.installer().install(unit.package())
+
+    assert (result.state, result.error) == ("failed", "new_code_rejected")
+    assert not (unit.app / ".env").exists()
+
+
+def test_a_first_install_that_is_rolled_back_leaves_no_settings_file(unit):
+    make_fresh(unit)
+    without_settings(unit)
+    unit.health = [False]
+
+    result = unit.installer().install(unit.package())
+
+    assert result.state == "failed" and "no controller code before" in result.detail
+    assert not (unit.app / ".env").exists()  # the unit is as it was, with no code and no settings
+
+
+def test_a_good_first_install_keeps_its_settings_file(unit):
+    make_fresh(unit)
+    without_settings(unit)
+
+    unit.installer().install(unit.package())
+    unit.installer().install(unit.package("1.1.1"))  # the next update leaves it alone
+
+    assert secret_in(unit.text(".env"))
+
+
 # --- a power cut ----------------------------------------------------------------------------
 
 def cut_after_the_switch(unit, version="1.2.0") -> None:

@@ -19,6 +19,8 @@ was, and the result says why:
     2  unpack    controller.tar.gz into a staging folder (RAM), plain files only, hashes checked
                  again against the signed manifest. It must hold app/ and requirements.txt
     3  packages  the wheels in the package, installed without internet (only if it has any)
+    3b settings  a unit with no .env gets one, with a JWT_SECRET of its own (see _ensure_settings).
+                 A .env that exists is never touched
     4  check     the new code loads with THIS unit's .env, like deploy-sc1.sh does
     5  release   copied to releases/<version>/. The running release is not touched. A marker
                  file says which release ran before
@@ -58,6 +60,7 @@ import errno
 import hashlib
 import json
 import os
+import secrets
 import shutil
 import subprocess
 import sys
@@ -301,13 +304,17 @@ class Installer:
             return self._record(Result("failed", version=_version_word(current), error=error.code, detail=error.detail))
 
         stage = layout.stage_dir / f"update-{int(time.time())}"
+        created_env = False
         try:
             code = self._unpack(package, manifest, stage)
             self._check_space(code)
             self._install_wheels(stage)
+            created_env = self._ensure_settings()
             self._check_new_code(code)
             release = self._make_release(code, manifest.version)
         except InstallError as error:
+            if created_env:  # a refused update leaves the unit exactly as it was
+                self._env_file.unlink(missing_ok=True)
             log.warning("update_refused", code=error.code, detail=error.detail)
             return self._record(Result("failed", target=manifest.version, version=_version_word(current),
                                        error=error.code, detail=error.detail))
@@ -322,7 +329,7 @@ class Installer:
             previous = f"{RELEASES_DIR}/{legacy}/{CODE_DIR}"
         today = datetime.now().strftime("%Y-%m-%d")
         marker = {
-            "from": current, "to": manifest.version, "previous": previous,
+            "from": current, "to": manifest.version, "previous": previous, "env_created": created_env,
             "release": f"{RELEASES_DIR}/{release.name}/{CODE_DIR}",
             "version_text": f"{manifest.version} {manifest.commit or '-'} {today}",
             "started": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -450,8 +457,42 @@ class Installer:
         if venv.parent == self.layout.app_dir and venv.is_dir():
             self._own(venv)
 
+    @property
+    def _env_file(self) -> Path:
+        return self.layout.app_dir / ".env"
+
+    def _ensure_settings(self) -> bool:
+        """A unit with no .env gets one, holding a JWT_SECRET that only this unit has. True if made.
+
+        A package never carries a .env: its secrets belong to the unit, and nothing may be sent to it
+        by hand. Every other setting has a default in app/config.py, which is in the package. The one
+        default that must not stay is JWT_SECRET ("changeme", the same on every unit). The controller's
+        service also refuses to start with no .env file (EnvironmentFile=). Site settings, like the
+        switch's password, are added later on the unit (app.switches.adopt writes them).
+
+        A .env that exists is never touched, empty or not. The file is private to the login user.
+        """
+        env_file = self._env_file
+        if env_file.exists():
+            return False
+        text = (
+            "# Made by the SC-1 updater when the controller was installed on a unit with no settings file.\n"
+            "# Every other setting has a default; add what this site needs (Switch-Setup.md). Edit by hand.\n"
+            f"JWT_SECRET={secrets.token_hex(32)}\n"
+        )
+        try:
+            descriptor = os.open(env_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                handle.write(text)
+            self._own(env_file, deep=False)
+        except OSError as exc:
+            env_file.unlink(missing_ok=True)
+            raise InstallError("settings_failed", f"{type(exc).__name__}: {str(exc)[:100]}") from exc
+        log.info("settings_file_created")  # never what is in it
+        return True
+
     def _check_new_code(self, code: Path) -> None:
-        env_file = self.layout.app_dir / ".env"
+        env_file = self._env_file
         copy = code / ".env"
         try:
             if env_file.is_file():
@@ -567,6 +608,8 @@ class Installer:
         release = marker.get("release")
         if release and self.links.target(layout.code) != release:
             _remove(layout.app_dir / Path(release).parent)  # the release that did not run
+        if marker.get("env_created"):  # the unit had none before this update: it has none again
+            self._env_file.unlink(missing_ok=True)
         layout.marker.unlink(missing_ok=True)
         version = _version_word(installed_version_text(layout))
         if previous is None:

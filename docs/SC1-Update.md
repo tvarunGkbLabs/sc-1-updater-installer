@@ -74,6 +74,11 @@ Connect to the SC-1, enter its setup code if it has one, tap "Update SC-1".
    signature, the version rule and every file's hash.
 3. Unpacks the code (plain files only), installs the wheels, and loads the new code with this unit's
    own `.env`. Anything wrong up to here changes nothing.
+   A package never carries a `.env`: its secrets stay on the unit. A unit that has none (a new SC-1)
+   gets one, made on the unit, with a random `JWT_SECRET` of its own and mode 0600. Every other setting
+   has a default in the controller's code. Site settings (the switch's password) are added later on
+   the unit: `python -m app.switches.adopt`. An existing `.env` is never touched. If the update is
+   refused or rolled back, a `.env` that was just made is removed again.
 4. Copies it to `releases/<version>/`. The running release is not touched. Writes the marker
    `/var/lib/authenticav/update-in-progress.json` (which release ran before).
 5. Points `app` at the new release (one rename: never half old, half new), writes `VERSION`, restarts
