@@ -1,0 +1,10 @@
+# What the updater runs on, pinned. install.sh builds its own virtual environment from these, offline,
+# from the wheels in the bundle (tools/make-bundle.ps1 downloads them for the SC-1: aarch64, Python 3.13).
+# A new package goes in here, and in the import check of install/install.sh.
+cffi==2.1.1
+cryptography==50.0.2
+dbus-fast==5.2.0
+pycparser==3.12
+segno==1.6.6
+structlog==26.1.0
+typing_extensions==4.15.0

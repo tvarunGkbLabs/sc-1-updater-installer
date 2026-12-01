@@ -1,0 +1,7 @@
+# Files that run on the SC-1 (Linux) must be LF, whatever the PC that commits them does.
+* text=auto eol=lf
+*.sh text eol=lf
+*.service text eol=lf
+*.path text eol=lf
+*.py text eol=lf
+*.ps1 text eol=crlf

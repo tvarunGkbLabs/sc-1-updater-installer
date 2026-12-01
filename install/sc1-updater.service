@@ -1,0 +1,50 @@
+# The SC-1's updater: Bluetooth setup, and software updates from the phone (sc1_updater/).
+#
+# Installed once, by install.sh, and never changed by a phone update. It is kept separate from the
+# controller on purpose: a controller that crashes or gets a bad update must not take away the way
+# to send the next one. @CONTROLLER_DIR@ is the controller's code folder, @UPDATER_DIR@ this project.
+#
+# It runs as root because registering a GATT service with BlueZ, joining Wi-Fi through NetworkManager
+# and handing a package to the installer are root-only on the SC-1. It writes nothing to disk itself:
+# updates are staged in RAM (/run/authenticav-update) and installed by a separate transient unit,
+# authenticav-update, which this service starts with systemd-run and which is not bound by the
+# restrictions below. That unit writes the controller's new release only while a person updates the
+# unit (docs/SC1-Update.md).
+#
+# Settings: the controller's .env (units set up before this project keep their HOTSPOT_* there), then
+# /etc/sc1-updater.env, which wins.
+[Unit]
+Description=AuthenticAV SC-1 updater (Bluetooth setup and software updates)
+After=bluetooth.service NetworkManager.service
+Wants=bluetooth.service
+# A restart of bluetoothd drops our GATT registration; restart with it.
+PartOf=bluetooth.service
+
+[Service]
+Type=simple
+WorkingDirectory=@UPDATER_DIR@
+Environment=PYTHONDONTWRITEBYTECODE=1
+EnvironmentFile=-@CONTROLLER_DIR@/.env
+EnvironmentFile=-/etc/sc1-updater.env
+# The SC-1 image ships with the radios rfkill-blocked. "-" keeps a failure here from stopping the
+# start; the service logs its own error if Bluetooth is still off, and keeps it on afterwards.
+ExecStartPre=-/usr/sbin/rfkill unblock bluetooth
+ExecStartPre=-/usr/sbin/rfkill unblock wifi
+ExecStartPre=-/usr/bin/nmcli radio wifi on
+ExecStart=@UPDATER_DIR@/.venv/bin/python -m sc1_updater
+Restart=always
+RestartSec=5
+# While something keeps failing (no Bluetooth adapter yet, bluetoothd broken), wait longer each time,
+# up to 2 min, instead of restarting and logging every 5 s forever.
+RestartSteps=5
+RestartMaxDelaySec=120
+
+# Writes go through BlueZ and NetworkManager over D-Bus, never from this process, so the system can
+# be read-only to it. It only reads the controller's folder (the version it runs, the .env).
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=read-only
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

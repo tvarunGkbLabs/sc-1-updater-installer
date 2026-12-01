@@ -1,0 +1,36 @@
+# AuthenticAV SC-1 hotspot keeper (sc1_updater/onboarding/hotspot.py).
+#
+# Keeps the SC-1's own Wi-Fi hotspot (Authentic-SC1, 192.168.50.1) starting at power-on and restarts it
+# when the Wi-Fi sits idle, so a phone can always reach the controller on a site with no router.
+# HOTSPOT_MODE (always, fallback or off) chooses how it treats a Wi-Fi saved by Bluetooth setup.
+#
+# Separate from sc1-updater.service on purpose: that one stops whenever bluetoothd does, and the
+# hotspot must not depend on Bluetooth. Runs as root because changing and starting a NetworkManager
+# profile is root-only on the SC-1. It writes nothing itself; NetworkManager rewrites the hotspot
+# profile once, the first time autoconnect is turned on (Zero-Write-Policy.md).
+#
+# Installed by install.sh unless HOTSPOT_MODE is off. @CONTROLLER_DIR@ is the controller's code folder
+# (its .env may still hold HOTSPOT_* on units set up before the updater existed), @UPDATER_DIR@ the updater.
+[Unit]
+Description=AuthenticAV SC-1 hotspot keeper
+After=NetworkManager.service
+Wants=NetworkManager.service
+
+[Service]
+Type=simple
+WorkingDirectory=@UPDATER_DIR@
+EnvironmentFile=-@CONTROLLER_DIR@/.env
+EnvironmentFile=-/etc/sc1-updater.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=@UPDATER_DIR@/.venv/bin/python -m sc1_updater.onboarding.hotspot
+# HOTSPOT_MODE=off exits 0 and stays stopped.
+Restart=on-failure
+RestartSec=10
+
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=read-only
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

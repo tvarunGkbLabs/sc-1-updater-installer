@@ -1,0 +1,13 @@
+# Starts authenticav-wifi-reset.service when the controller asks for a factory reset of the saved
+# Wi-Fi (the controller cannot delete a Wi-Fi profile itself: it runs without root, see
+# sc1_updater/onboarding/reset_wifi.py). The controller's name for this unit is fixed: it asks
+# systemd whether authenticav-wifi-reset.path is active.
+[Unit]
+Description=Watch for a factory-reset request from the AuthenticAV controller
+
+[Path]
+PathExists=@CONTROLLER_DIR@/data/wifi-reset.request
+Unit=authenticav-wifi-reset.service
+
+[Install]
+WantedBy=multi-user.target

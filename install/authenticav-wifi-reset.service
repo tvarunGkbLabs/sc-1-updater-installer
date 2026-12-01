@@ -1,0 +1,19 @@
+# Forgets the SC-1's saved Wi-Fi networks for a factory reset. Started by authenticav-wifi-reset.path,
+# never enabled on its own. Runs as root because deleting a NetworkManager profile is root-only on
+# the SC-1; it does one job and exits. It may write only to the controller's data directory, to
+# remove the request file.
+[Unit]
+Description=Forget the SC-1's saved Wi-Fi (factory reset)
+After=NetworkManager.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=@UPDATER_DIR@
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=@UPDATER_DIR@/.venv/bin/python -m sc1_updater.onboarding.reset_wifi @CONTROLLER_DIR@/data/wifi-reset.request
+
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=read-only
+ReadWritePaths=@CONTROLLER_DIR@/data
+PrivateTmp=yes

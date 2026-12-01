@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+# The signing key never goes in git. keygen refuses to write inside this repository.
+update-private.key
+*.pem
