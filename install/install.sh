@@ -71,7 +71,6 @@ value_of() {
 }
 # The pipes below never feed `grep -q`: it stops at the first match, the writer gets SIGPIPE, and
 # with pipefail that turns a match into a failure. Capture first, then look.
-has_text() { local text; text="$(cat)"; [[ "$text" == *"$1"* ]]; }
 connection_listed() {  # connection_listed NAME [--active]
   local names; names="$(nmcli -t -f NAME connection show ${2:-} 2>/dev/null || true)"
   grep -qx "$1" <<<"$names"
@@ -122,7 +121,8 @@ install_packages() {  # install_packages VENV_PYTHON: the bundle's wheels, no in
   "$1" -m pip install --quiet --disable-pip-version-check --no-index --no-compile --find-links "$WHEELS" "${pins[@]}"
 }
 IMPORTS="import sc1_updater.__main__, sc1_updater.updater.installer, sc1_updater.onboarding.hotspot, sc1_updater.onboarding.provision"
-package_check="import cryptography, dbus_fast, segno, structlog; print('cryptography', cryptography.__version__, '| dbus-fast', dbus_fast.__version__, '| segno', segno.__version__, '| structlog', structlog.__version__, ': ok')"
+# Versions come from the installed metadata: not every package has a __version__ (dbus_fast has none).
+package_check="import importlib.metadata as m, cryptography, dbus_fast, segno, structlog; print(' | '.join(n + ' ' + m.version(n) for n in ('cryptography', 'dbus-fast', 'segno', 'structlog')), ': ok')"
 
 step "2/8 Build a throwaway Python environment (no internet needed)"
 "$PYTHON" -m venv "$STAGE/.venv"
@@ -147,7 +147,9 @@ sudo mkdir -p "$UPDATER_DIR"
 sudo cp -a "$STAGE/sc1_updater" "$STAGE/requirements.txt" "$UPDATER_DIR/"
 # The environment is built where it will live: a virtual environment cannot be moved afterwards.
 sudo "$PYTHON" -m venv "$UPDATER_DIR/.venv"
-sudo env PYTHONDONTWRITEBYTECODE=1 bash -c "$(declare -f install_packages); pins=($(printf '%q ' "${pins[@]}")); WHEELS=$(printf '%q' "$WHEELS"); install_packages '$UPDATER_DIR/.venv/bin/python'"
+sudo env PYTHONDONTWRITEBYTECODE=1 "$UPDATER_DIR/.venv/bin/python" -m pip install --quiet --disable-pip-version-check \
+  --no-index --no-compile --find-links "$WHEELS" "${pins[@]}"
+sudo "$UPDATER_DIR/.venv/bin/python" -c "$package_check"
 sudo chown -R root:root "$UPDATER_DIR"
 sudo chmod -R go-w "$UPDATER_DIR"
 (cd "$UPDATER_DIR" && sudo env PYTHONDONTWRITEBYTECODE=1 HOTSPOT_MODE="$HOTSPOT_MODE" CONTROLLER_DIR="$CONTROLLER_DIR" \

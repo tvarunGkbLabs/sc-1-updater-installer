@@ -153,6 +153,14 @@ def test_a_hotspot_mode_that_does_not_exist_in_the_settings_is_refused(unit):
     assert untouched(unit)
 
 
+def test_the_package_check_does_not_need_a_version_attribute_that_some_packages_lack():
+    """The first run on a real unit stopped on `dbus_fast.__version__`, which does not exist."""
+    code = "\n".join(line for line in SCRIPT.read_text(encoding="utf-8").splitlines()
+                     if not line.lstrip().startswith("#"))
+    assert "__version__" not in code  # the comment that explains it may name it
+    assert "importlib.metadata" in code
+
+
 UNITS = ("sc1-updater.service", "authenticav-hotspot.service",
          "authenticav-wifi-reset.service", "authenticav-wifi-reset.path")
 
