@@ -82,20 +82,27 @@ class Fixture:
         (self.app / "requirements.txt").write_text("old reqs\n")
         (self.app / ".env").write_text("SECRET=keep-me\n")
         (self.app / "VERSION").write_text("c113330 2026-11-23\n")
+        # What comes with the unit, not with a package: data/ and the controller's own Python.
+        (self.app / "data").mkdir()
+        self.python = self.app / ".venv" / "bin" / "python"
+        self.python.parent.mkdir(parents=True)
+        self.python.write_text("#!/not run in tests\n")
         self.layout = Layout(
             app_dir=self.app, state_dir=tmp_path / "state", stage_dir=tmp_path / "stage",
-            public_key_file=tmp_path / "key.pub", python=Path("python"),
+            public_key_file=tmp_path / "key.pub", python=self.python,
         )
         self.links = CopyLinks()
         self.key = Ed25519PrivateKey.generate()
         self.public = base64.b64encode(self.key.public_key().public_bytes_raw()).decode()
         self.calls: list[list[str]] = []
+        self.timeouts: dict[tuple, float] = {}  # the longest a command was given, by its first two words
         self.fail = lambda argv, kwargs: False  # make a command fail
-        self.health: list[bool] = [True]  # answers, in order; the last one repeats
+        self.health: list = [True]  # answers, in order (True, or the /health body); the last one repeats
         self.clock = [0.0]
 
     def run(self, argv, **kwargs):
         self.calls.append(list(argv))
+        self.timeouts[tuple(argv[:2])] = kwargs.get("timeout")
         if self.fail(argv, kwargs):
             return 1, "boom"
         return 0, ""
@@ -229,6 +236,85 @@ def test_healthy_means_still_healthy_a_few_seconds_later(unit):
     assert (result.state, result.error) == ("rolled_back", "health_check_failed")
 
 
+def test_a_controller_that_crashed_and_was_started_again_is_not_healthy(unit):
+    # systemd (Restart=always) starts a crashed controller again and that one answers ok too: only its
+    # pid tells the two apart.
+    unit.health = [{"status": "ok", "pid": 101}, {"status": "ok", "pid": 202}]
+
+    result = unit.installer().install(unit.package())
+
+    assert (result.state, result.error) == ("rolled_back", "health_check_failed")
+
+
+def test_the_same_process_answering_twice_is_healthy(unit):
+    unit.health = [{"status": "ok", "pid": 101}]
+
+    assert unit.installer().install(unit.package()).state == "done"
+
+
+def test_the_restart_is_given_longer_than_a_slow_stop_takes(unit):
+    # A unit still on an old service file can take systemd's default 90 s to stop while a live
+    # preview is open. Giving up sooner rolled back an update that was fine.
+    unit.installer().install(unit.package())
+
+    assert unit.timeouts[("systemctl", "restart")] >= 120
+
+
+# --- what the unit must have before the first package -----------------------------------------
+
+def _no_venv(unit):
+    shutil.rmtree(unit.app / ".venv")
+
+
+def _no_data(unit):
+    shutil.rmtree(unit.app / "data")
+
+
+def _no_service(unit):
+    unit.fail = lambda argv, kwargs: argv[:2] == ["systemctl", "cat"]
+
+
+def _no_folder(unit):
+    shutil.rmtree(unit.app)
+
+
+@pytest.mark.parametrize("break_it, missing", [
+    (_no_venv, ".venv"), (_no_data, "data/"), (_no_service, "authenticav-controller"), (_no_folder, "the folder"),
+])
+def test_a_unit_without_what_the_controller_runs_on_is_told_so_before_anything_changes(unit, break_it, missing):
+    break_it(unit)
+
+    result = unit.installer().install(unit.package())
+
+    assert (result.state, result.error) == ("failed", "controller_not_prepared")
+    assert missing in result.detail
+    assert unit.restarts == 0
+    assert not (unit.app / "releases").exists() and not (unit.app / ".env.new").exists()
+    if break_it is not _no_folder:
+        assert unit.untouched()
+
+
+def test_a_new_unit_that_is_not_prepared_is_not_given_a_settings_file(unit):
+    make_fresh(unit)
+    (unit.app / ".env").unlink()
+    _no_venv(unit)
+
+    result = unit.installer().install(unit.package())
+
+    assert result.error == "controller_not_prepared"
+    assert not (unit.app / ".env").exists()
+
+
+def test_a_unit_with_no_venv_has_no_python_to_fall_back_on(tmp_path):
+    # The updater's own Python has none of the controller's packages: it must never stand in.
+    controller = tmp_path / "authenticav-controller"
+    controller.mkdir()
+
+    layout = Layout.from_env({"CONTROLLER_DIR": str(controller), "UPDATE_STATE_DIR": str(tmp_path / "state")})
+
+    assert layout.python == controller / ".venv" / "bin" / "python"
+
+
 def test_a_windows_build_with_crlf_line_ends_is_made_unix(unit):
     package = unit.package(code={**NEW_CODE, "app/main.py": "line one\r\nline two\r\n"})
 
@@ -250,18 +336,62 @@ def test_the_next_update_must_be_newer_than_the_one_installed(unit):
 
 
 def test_only_the_last_three_releases_are_kept_and_never_the_running_one(unit):
-    for step, version in enumerate(("1.1.0", "1.2.0", "1.3.0", "1.4.0")):
+    for version in ("1.1.0", "1.2.0", "1.3.0", "1.4.0"):
         assert unit.installer().install(unit.package(version)).state == "done"
-        moment = 1_000_000 + step * 10  # releases are told apart by when they were made
-        for folder in (unit.app / "releases").iterdir():
-            if folder.name == version:
-                os.utime(folder, (moment, moment))
-            elif folder.name.startswith("legacy-"):
-                os.utime(folder, (999_000, 999_000))  # the code from before releases is the oldest
         unit.clock[0] = 0
 
     assert unit.releases == ["1.2.0", "1.3.0", "1.4.0"]
     assert unit.linked == "releases/1.4.0/app"
+
+
+def test_which_releases_are_old_is_decided_by_version_not_by_file_time(unit):
+    # An SC-1 with no clock sets a wrong one: the newest release can carry the oldest time.
+    for step, version in enumerate(("1.1.0", "1.2.0", "1.3.0", "1.4.0")):
+        assert unit.installer().install(unit.package(version)).state == "done"
+        for folder in (unit.app / "releases").iterdir():
+            moment = 2_000_000 - step * 10_000  # each release made later gets an EARLIER time
+            os.utime(folder, (moment, moment))
+        unit.clock[0] = 0
+
+    assert unit.releases == ["1.2.0", "1.3.0", "1.4.0"]
+
+
+def test_a_release_a_power_cut_left_half_made_is_cleaned_up(unit):
+    unit.installer().install(unit.package("1.1.0"))
+    (unit.app / "releases" / "1.2.0.tmp" / "app").mkdir(parents=True)
+
+    unit.installer().install(unit.package("1.3.0"))
+
+    assert not any(name.endswith(".tmp") for name in unit.releases)
+
+
+def test_everything_is_written_out_before_the_marker_and_again_before_it_goes(unit, monkeypatch):
+    # ext4 holds new files in memory for up to about 30 s: without a sync a power cut right after
+    # "Update successful" could leave the new code as empty files with the marker already gone.
+    seen = []
+    monkeypatch.setattr(inst.os, "sync", lambda: seen.append(unit.layout.marker.exists()), raising=False)
+
+    assert unit.installer().install(unit.package()).state == "done"
+
+    assert seen[0] is False  # the release is on disk before the marker is written
+    assert seen[-1] is True  # and the switch is on disk before the marker is removed
+
+
+def test_a_version_file_that_cannot_be_rewritten_at_the_end_does_not_leave_the_marker(unit, monkeypatch):
+    original = Installer._write_version
+    calls = []
+
+    def write_version(self, text):
+        calls.append(text)
+        if len(calls) == 2:  # the first is the switch itself, the second is the final rewrite
+            raise OSError(28, "No space left on device")
+        return original(self, text)
+    monkeypatch.setattr(Installer, "_write_version", write_version)
+
+    result = unit.installer().install(unit.package())
+
+    assert result.state == "done"
+    assert not inst.update_in_progress(unit.layout)  # a marker left behind would block every later update
 
 
 # --- a package that must not be installed ---------------------------------------------------
@@ -504,7 +634,6 @@ def owned_by_the_login_user(unit, monkeypatch, python: Path) -> Chowns:
 
 def test_what_the_installer_writes_belongs_to_the_owner_of_the_code_never_through_a_link(unit, monkeypatch):
     venv = unit.app / ".venv"
-    (venv / "bin").mkdir(parents=True)
     (venv / "lib" / "segno").mkdir(parents=True)
     (venv / "lib" / "segno" / "__init__.py").write_text("")
     chowns = owned_by_the_login_user(unit, monkeypatch, venv / "bin" / "python")
@@ -520,8 +649,11 @@ def test_what_the_installer_writes_belongs_to_the_owner_of_the_code_never_throug
     assert all((uid, gid, follow) == (1000, 1000, False) for _, uid, gid, follow in chowns)
 
 
-def test_a_python_outside_the_code_folder_is_never_given_away(unit, monkeypatch):
-    chowns = owned_by_the_login_user(unit, monkeypatch, Path("/usr/bin/python3"))
+def test_a_python_outside_the_code_folder_is_never_given_away(unit, monkeypatch, tmp_path):
+    elsewhere = tmp_path / "elsewhere" / "bin" / "python"  # a Layout of any other shape: defence in depth
+    elsewhere.parent.mkdir(parents=True)
+    elsewhere.write_text("not run in tests\n")
+    chowns = owned_by_the_login_user(unit, monkeypatch, elsewhere)
 
     unit.installer().install(unit.package(wheels={"segno-1.6.6-py3-none-any.whl": b"w"}))
 

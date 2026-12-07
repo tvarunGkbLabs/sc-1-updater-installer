@@ -450,6 +450,23 @@ async def test_setup_code_gates_credentials_per_phone_and_expires():
         controller.submit(CREDS, phone)  # authorization lapsed
 
 
+def test_a_phone_that_keeps_writing_stays_authorized_for_as_long_as_it_does():
+    # An update over a slow link takes longer than 10 minutes: the code's window runs from the phone's
+    # last write, not from the moment the code was given.
+    clock = Clock()
+    controller, _ = _controller(code="123456", clock=clock)
+    phone = "/org/bluez/hci0/dev_AA"
+    controller.authorize(b'{"code":"123456"}', phone)
+
+    for _ in range(4):  # 4 x 400 s: 1600 s in all, never 600 s without a write
+        clock.now += 400
+        controller.require_authorized(phone)
+
+    clock.now += 601  # then it goes quiet
+    with pytest.raises(NotAuthorized):
+        controller.require_authorized(phone)
+
+
 def test_wrong_codes_lock_setup_out():
     clock = Clock()
     controller, _ = _controller(code="123456", clock=clock)

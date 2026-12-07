@@ -39,9 +39,27 @@ The previous release stays until the new one has run well for 5 seconds; the las
 ## One time per unit
 
 Put the updater on the unit (README.md, "Install on an SC-1"). A unit with no Bluetooth adapter is
-refused: the updater cannot work without one. The controller is **not** needed: a new SC-1 has none,
-and the first package installs it. A unit deployed before this existed (its `app/` is a plain folder)
-keeps that code as the first "legacy" release, so the first update is rolled back to it if it fails.
+refused: the updater cannot work without one. The controller's **code** is not needed: a new SC-1 has
+none, and the first package installs it. A unit deployed before this existed (its `app/` is a plain
+folder) keeps that code as the first "legacy" release, so the first update is rolled back to it if it
+fails.
+
+### What the unit must have before its first package
+
+A package is only the controller's code. What the code runs on comes with the unit (the SD card image,
+or the first deployment of a unit that had a controller before):
+
+| Needed | Why |
+|---|---|
+| the folder `~/authenticav-controller` | the releases are made inside it |
+| `.venv/` there, with the controller's Python packages | the new code is loaded with it before anything changes |
+| `data/` there | the controller's service may write only there, and does not start without the folder |
+| the systemd service `authenticav-controller` | it is what the update restarts |
+
+The installer checks all four first. A unit that lacks one is told so at once: the update is refused with
+`controller_not_prepared` (the app says "not ready to take the software yet"), its `detail` names what is
+missing, and nothing is changed. Without this check the update would unpack, switch, fail to restart and
+roll back to nothing. `install.sh` prints the same list at its end, so it is known when the updater is put on.
 
 ## Make a package (on the PC that holds the signing key)
 
@@ -62,10 +80,12 @@ python tools/make_firmware.py verify sc1-update-1.1.0.zip --public-key <folder>/
 
 ## Send it
 
-In the app (admins): Utilities, SC-1 software update. With no SC-1 on the phone's Wi-Fi, the "No SC-1
-found" page after login has "Update SC-1 Software" too: the update needs only Bluetooth. Either put the
-file at `assets/updates/sc1-update.zip` and build the app, or tap "Choose update file from phone".
-Connect to the SC-1, enter its setup code if it has one, tap "Update SC-1".
+In the app (admins): Utilities, SC-1 software update. The app opens with no SC-1 on the phone's Wi-Fi
+too, and then shows a banner with "Update SC-1 (Bluetooth)": the update needs only Bluetooth, no Wi-Fi
+and no internet. Either put the file at `assets/updates/sc1-update.zip` and build the app, or tap
+"Choose update file from phone". Connect to the SC-1, enter its setup code if it has one, tap "Update SC-1".
+Wi-Fi is only needed for what talks to the boxes (scanning Rx/Tx, switching, status): "Find SC-1" in the
+banner looks for the controller on the network.
 
 ## What the SC-1 does
 
@@ -81,10 +101,17 @@ Connect to the SC-1, enter its setup code if it has one, tap "Update SC-1".
    refused or rolled back, a `.env` that was just made is removed again.
 4. Copies it to `releases/<version>/`. The running release is not touched. Writes the marker
    `/var/lib/authenticav/update-in-progress.json` (which release ran before).
+   Everything written so far is flushed to the card (`sync`) before the marker exists, so a power cut
+   cannot leave the new code as empty files.
 5. Points `app` at the new release (one rename: never half old, half new), writes `VERSION`, restarts
-   `authenticav-controller`.
-6. Waits up to 60 s for `/health` to say ok, and ok again 5 s later. Healthy: done. Not healthy: `app`
-   points at the previous release again, the controller restarts, the result is `rolled_back`.
+   `authenticav-controller` (given up to 120 s: the unit's service file cuts open requests after 5 s and
+   stops after 20 s, but an older service file can take 90 s while a live preview is open).
+6. Waits up to 60 s for `/health` to say ok, and ok again 5 s later **from the same process** (`/health`
+   says its `pid`): a controller that crashed and was started again by systemd answers ok too, with another
+   pid, and does not count as healthy. Healthy: the files are flushed again, the marker goes, the result is
+   `done`. Not healthy: `app` points at the previous release again, the controller restarts, the result is
+   `rolled_back`. Old releases are pruned by version number, not by file time (a unit with no clock has a
+   wrong one), and a release a power cut left half made is deleted.
 7. The result stays in `/var/lib/authenticav/update-result.json`, so the phone can read it.
 
 A unit that had no controller before and whose first package fails is left with none, as it was.
@@ -116,8 +143,13 @@ cp ~/authenticav-controller/releases/<version>/requirements.txt ~/authenticav-co
 sudo systemctl start authenticav-controller
 ```
 
-One case it cannot fix by itself: a power cut in the instant between the two renames that move a
-pre-release `app/` folder into `releases/legacy-*` leaves `app` missing. Put it back from that folder.
+A power cut in the instant between the two renames that move a pre-release `app/` folder into
+`releases/legacy-*` leaves `app` missing; the recovery at the next start moves it back like any other
+interruption. If it ever does not, put it back by hand from that folder.
+
+A marker that nothing is working on (the installer was killed, a disk write failed at the very end) no
+longer leaves the unit answering "busy" for ever: the next time a phone starts an update the updater runs
+the same recovery as at its own start, and the phone's second try goes through.
 
 ## Not decided yet
 

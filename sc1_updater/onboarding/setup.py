@@ -186,10 +186,14 @@ class SetupController:
         """Raise NotAuthorized unless no code is needed or `device` gave the right one lately."""
         if self._code is None:
             return
+        now = self._clock()
         expiry = self._authorized.get(device)
-        if expiry is None or self._clock() >= expiry:
+        if expiry is None or now >= expiry:
             self._authorized.pop(device, None)
             raise NotAuthorized("write the setup code first")
+        # 10 minutes since this phone was last heard, not since it gave the code: an update sent over
+        # a slow link takes longer than that, and must not be cut off in the middle of its transfer.
+        self._authorized[device] = now + AUTHORIZATION_SECONDS
 
     def submit(self, raw: bytes, device: str = "") -> None:
         """Start joining the Wi-Fi in `raw`. Returns at once; progress arrives via Status."""

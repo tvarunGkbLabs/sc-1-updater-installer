@@ -90,6 +90,11 @@ MAX_TAR_MEMBERS = 5000
 HEALTH_TIMEOUT_SECONDS = 60
 HEALTH_POLL_SECONDS = 2
 HEALTH_CONFIRM_SECONDS = 5  # still answering this long after the first ok
+# `systemctl restart` returns when the old process has stopped and the new one has started. The unit
+# cuts open requests after 5 s (--timeout-graceful-shutdown) and systemd kills it after 20 s
+# (TimeoutStopSec), but a unit still on an older service file can take systemd's default 90 s to stop.
+# Giving up before that would roll back an update that was fine.
+RESTART_TIMEOUT_SECONDS = 120
 
 MARKER_NAME = "update-in-progress.json"
 RESULT_NAME = "update-result.json"
@@ -118,12 +123,21 @@ def run_command(argv, *, cwd=None, timeout=120, env=None) -> tuple[int, str]:
     return done.returncode, (done.stdout or "") + (done.stderr or "")
 
 
-def http_health(url: str) -> bool:
+def http_health(url: str) -> dict | None:
+    """The controller's /health answer if it says ok, otherwise None."""
     try:
         with urllib.request.urlopen(url, timeout=3) as response:
-            return response.status == 200 and json.load(response).get("status") == "ok"
+            answer = json.load(response)
+            if response.status == 200 and isinstance(answer, dict) and answer.get("status") == "ok":
+                return answer
     except (OSError, ValueError):
-        return False
+        pass
+    return None
+
+
+def _process_of(answer: object) -> object:
+    """Which controller process answered (its pid), or None for a controller that does not say."""
+    return answer.get("pid") if isinstance(answer, dict) else None
 
 
 class InstallError(Exception):
@@ -153,6 +167,14 @@ class Links:
     def remove(self, path: Path) -> None:
         if path.is_symlink():
             path.unlink()
+
+
+def _release_order(folder: Path) -> tuple:
+    """Sort key of a release folder: versions by number, anything else (legacy-<time>) before them all."""
+    try:
+        return 1, fp.parse_version(folder.name), folder.name
+    except ValueError:
+        return 0, (0, 0, 0), folder.name
 
 
 def _remove(path: Path) -> None:
@@ -191,6 +213,8 @@ class Layout:
         env = os.environ if env is None else env
         here = Path(__file__).resolve().parent
         app_dir = Path(env.get("UPDATE_APP_DIR") or Settings.from_env(env).controller_dir)
+        # Never the updater's own Python in its place: a unit with no venv is told so (see
+        # Installer._check_controller_ready), not given an update that cannot load.
         venv_python = app_dir / ".venv" / "bin" / "python"
         owner = None
         if hasattr(os, "chown") and app_dir.exists():
@@ -201,7 +225,7 @@ class Layout:
             state_dir=Path(env.get("UPDATE_STATE_DIR", "/var/lib/authenticav")),
             stage_dir=Path(env.get("UPDATE_STAGE_DIR", "/run/authenticav-update")),
             public_key_file=Path(env.get("UPDATE_PUBLIC_KEY_FILE", here / "update-public.key")),
-            python=venv_python if venv_python.exists() else Path(sys.executable),
+            python=venv_python,
             owner=owner,
             controller_service=env.get("UPDATE_CONTROLLER_SERVICE", "authenticav-controller"),
             health_url=env.get("UPDATE_HEALTH_URL", "http://127.0.0.1:8000/health"),
@@ -277,7 +301,7 @@ def _write_json(path: Path, data: dict) -> None:
 class Installer:
     def __init__(
         self, layout: Layout, public_key, *, run: Runner = run_command,
-        healthy: Callable[[str], bool] = http_health, sleep: Callable[[float], None] = time.sleep,
+        healthy: Callable[[str], object] = http_health, sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic, health_timeout: float = HEALTH_TIMEOUT_SECONDS,
         links: Links | None = None,
     ) -> None:
@@ -306,6 +330,7 @@ class Installer:
         stage = layout.stage_dir / f"update-{int(time.time())}"
         created_env = False
         try:
+            self._check_controller_ready()
             code = self._unpack(package, manifest, stage)
             self._check_space(code)
             self._install_wheels(stage)
@@ -377,6 +402,29 @@ class Installer:
         return self._roll_back(marker, "interrupted")
 
     # ------------------------------------------------------------------ steps
+
+    def _check_controller_ready(self) -> None:
+        """What the controller needs that no package brings, before anything is changed.
+
+        A package is only the controller's code. Its folder, its Python with the packages (.venv),
+        data/ (the service may write only there, and does not start without it) and its systemd
+        service belong to the unit: they come with the SD card image, or from deploy-sc1.sh on a unit
+        that had a controller before. Without them the update would unpack, switch, fail to restart
+        and roll back to nothing; this says so at once, and what is missing.
+        """
+        layout = self.layout
+        missing = []
+        if not layout.app_dir.is_dir():
+            missing.append(f"the folder {layout.app_dir}")
+        else:
+            if not layout.python.is_file():
+                missing.append(".venv (the controller's Python and packages)")
+            if not (layout.app_dir / "data").is_dir():
+                missing.append("data/")
+        if self._run(["systemctl", "cat", layout.controller_service], timeout=20)[0] != 0:
+            missing.append(f"the service {layout.controller_service}")
+        if missing:
+            raise InstallError("controller_not_prepared", "missing: " + ", ".join(missing))
 
     def _unpack(self, package: Path, manifest: fp.Manifest, stage: Path) -> Path:
         try:
@@ -524,6 +572,10 @@ class Installer:
                 shutil.copyfile(code / name, temporary / name)
             self._own(temporary)
             os.replace(temporary, release)
+            # On the card the files may still be only in memory: a power cut a few seconds from now
+            # could leave the new code as empty files while the marker and the link are on disk. So
+            # everything is written out before the marker (and the switch) exist.
+            self._sync()
         except OSError as exc:
             shutil.rmtree(temporary, ignore_errors=True)
             reason = "no_space" if exc.errno == errno.ENOSPC else "install_failed"
@@ -563,23 +615,40 @@ class Installer:
         self._own(path)
 
     def _restart(self) -> None:
-        code, output = self._run(["systemctl", "restart", self.layout.controller_service], timeout=60)
+        code, output = self._run(["systemctl", "restart", self.layout.controller_service],
+                                 timeout=RESTART_TIMEOUT_SECONDS)
         if code != 0:
             raise RuntimeError(f"systemctl restart failed: {output.strip()[-100:]}")
 
     def _wait_healthy(self) -> bool:
-        """Answers ok within the timeout, and still answers ok a few seconds later."""
+        """Answers ok within the timeout, and the same process still answers ok a few seconds later."""
         deadline = self._clock() + self._health_timeout
         while True:
-            if self._healthy(self.layout.health_url):
+            first = self._healthy(self.layout.health_url)
+            if first:
                 self._sleep(HEALTH_CONFIRM_SECONDS)
-                return self._healthy(self.layout.health_url)
+                second = self._healthy(self.layout.health_url)
+                # systemd starts a crashed controller again (Restart=always) and that one answers ok
+                # too: another pid means it did not stay up, so this start was not healthy.
+                return bool(second) and _process_of(first) == _process_of(second)
             if self._clock() >= deadline:
                 return False
             self._sleep(HEALTH_POLL_SECONDS)
 
+    @staticmethod
+    def _sync() -> None:
+        """Write everything out to the card now (no os.sync on Windows, where tests run)."""
+        if hasattr(os, "sync"):
+            os.sync()
+
     def _finish(self, marker: dict) -> Result:
-        self._write_version(marker.get("version_text"))
+        try:
+            self._write_version(marker.get("version_text"))
+        except OSError as exc:  # _switch_to wrote the same text already; a full disk must not leave the marker
+            log.warning("update_version_not_rewritten", error=repr(exc))
+        # The link, VERSION and the release must be on disk before the marker goes: once it is gone
+        # nothing can tell that this update was ever in doubt.
+        self._sync()
         self.layout.marker.unlink(missing_ok=True)
         self._prune_releases()
         log.info("update_done", version=marker.get("to"))
@@ -626,8 +695,11 @@ class Installer:
             return
         running = self.links.target(self.layout.code)
         keep = {Path(running).parent.name} if running else set()
+        for unfinished in releases.glob("*.tmp"):  # a release that a power cut stopped halfway
+            _remove(unfinished)
+        # Newest first by version, never by file time: an SC-1 that has no clock sets a wrong one.
         folders = sorted((p for p in releases.iterdir() if p.is_dir() and not p.is_symlink()),
-                         key=lambda p: (p.stat().st_mtime_ns, p.name), reverse=True)
+                         key=_release_order, reverse=True)
         for old in folders[KEEP_RELEASES:]:
             if old.name not in keep:
                 shutil.rmtree(old, ignore_errors=True)

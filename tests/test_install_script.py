@@ -123,6 +123,25 @@ def test_a_missing_controller_folder_is_refused(unit):
     assert untouched(unit)
 
 
+def test_an_updater_is_not_replaced_while_it_is_installing_a_controller(unit):
+    # Step 4 moves /opt/sc1-updater aside; the installer that is running lives in it.
+    state = unit["root"] / "state"
+    state.mkdir()
+    (state / "update-in-progress.json").write_text("{}")
+
+    code, out = run(unit, STATE_DIR=posix(state))
+
+    assert code == 1 and "update is running or was interrupted" in out
+    assert "Nothing about this unit was changed." in out
+    assert untouched(unit)
+
+
+def test_the_script_is_valid_shell():
+    done = subprocess.run([BASH, "-n", posix(SCRIPT)], capture_output=True, text=True, timeout=30)
+
+    assert done.returncode == 0, done.stderr
+
+
 def test_a_bundle_without_exactly_one_package_is_refused(unit):
     (unit["bundle"] / "sc1-updater-abc1234.tar.gz").unlink()
     code, out = run(unit)

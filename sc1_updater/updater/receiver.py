@@ -39,7 +39,7 @@ import structlog
 
 from sc1_updater.updater import firmware_package as fp
 from sc1_updater.updater import installer as inst
-from sc1_updater.onboarding.setup import InvalidRequest, _dump, _load_object
+from sc1_updater.onboarding.setup import InvalidRequest, NotAuthorized, _dump, _load_object
 from sc1_updater.onboarding.wifi import run_command
 
 UPDATER_ROOT = Path(__file__).resolve().parents[2]  # the folder that holds sc1_updater/
@@ -54,6 +54,9 @@ INSTALLER_UNIT = "authenticav-update"
 RECOVERY_UNIT = "authenticav-update-recover"
 PART_NAME = "update.zip.part"
 PACKAGE_NAME = "update.zip"
+# A notification holds at most the connection's MTU minus 3 bytes, and an iPhone settles on an MTU of
+# 185: a status longer than this would be cut, and the app could not read it.
+MAX_STATUS_BYTES = 180
 
 AsyncRunner = Callable[[list[str], int], Awaitable[tuple[int, str, str]]]
 
@@ -90,6 +93,7 @@ class UpdateReceiver:
         self._last_ack = 0
         self._last_resync = -1e9
         self._watcher: asyncio.Task | None = None
+        self._recovery: asyncio.Task | None = None
 
     # ------------------------------------------------------------------ what the phone reads
 
@@ -103,10 +107,18 @@ class UpdateReceiver:
     def status_bytes(self) -> bytes:
         if self._state == "idle":
             self._load_from_disk()
-        return _dump({
+        status = {
             "state": self._state, "received": self._received, "size": self._size,
-            "version": self._installed(), "target": self._target, "error": self._error, "detail": self._detail,
-        })
+            "version": self._installed(), "target": self._target, "error": self._error,
+            "detail": " ".join((self._detail or "").split()).encode("ascii", "replace").decode() or None,
+        }
+        data = _dump(status)
+        # The detail is only a hint (the error code says what happened): shorten it until the whole
+        # status fits one notification.
+        while len(data) > MAX_STATUS_BYTES and status["detail"]:
+            status["detail"] = status["detail"][:-10].rstrip() or None
+            data = _dump(status)
+        return data
 
     def _installed(self) -> str | None:
         return inst._version_word(inst.installed_version_text(self.layout))
@@ -151,6 +163,7 @@ class UpdateReceiver:
                 raise InvalidRequest(str(exc)) from exc
 
         if self._state in ("verifying", "installing", "restarting") or inst.update_in_progress(self.layout):
+            self._recover_stale_marker()
             return self._refuse("busy", version)
         if not self.supported:
             return self._refuse("no_trusted_key", version)
@@ -197,7 +210,16 @@ class UpdateReceiver:
         self._notify()
 
     def data(self, frame: bytes, device: str) -> None:
-        self._authorize(device)
+        try:
+            self._authorize(device)
+        except NotAuthorized:
+            if self._state == "receiving":
+                # Frames are written without a response: the phone is never told one was refused and
+                # would wait for "received" to move until it timed out. Say so on the status.
+                self._drop_partial()
+                self._refuse("not_authorized", self._target)
+                return
+            raise
         if self._state != "receiving" or self._file is None or len(frame) <= 4:
             return
         offset, payload = int.from_bytes(frame[:4], "big"), frame[4:]
@@ -234,7 +256,44 @@ class UpdateReceiver:
         os.replace(part, package)
         self._state = "verifying"
         self._notify()
-        self._watcher = asyncio.get_running_loop().create_task(self._install(package))
+        self._spawn(self._install(package))
+
+    def _spawn(self, coroutine) -> None:
+        """Watch the installer in the background. Whatever goes wrong there is reported to the phone
+        and logged: a task that fails quietly would leave this receiver "busy" until a restart."""
+        task = asyncio.get_running_loop().create_task(coroutine)
+        task.add_done_callback(self._task_ended)
+        self._watcher = task
+
+    def _task_ended(self, task: asyncio.Task) -> None:
+        if task.cancelled() or task.exception() is None:
+            return
+        log.error("update_watcher_failed", error=repr(task.exception()))
+        self._close_file()
+        self._state, self._error, self._detail = "failed", "install_failed", None
+        self._notify()
+
+    async def _run_command(self, argv: list[str], timeout: int) -> tuple[int, str, str]:
+        """The runner, with a command that cannot run or does not answer in time as a failure (-1)."""
+        try:
+            return await self._run(argv, timeout)
+        except (asyncio.TimeoutError, OSError) as exc:
+            return -1, "", f"{type(exc).__name__}: {exc}"
+
+    def _recover_stale_marker(self) -> None:
+        """A marker that nothing is working on (the installer was killed, a write failed): finish or
+        undo that update as a start of this service does. Without it the unit would answer "busy"
+        until it is restarted. This begin is still refused: the phone tries again."""
+        working = (self._watcher is not None and not self._watcher.done()) or \
+                  (self._recovery is not None and not self._recovery.done())
+        if working:
+            return
+        try:
+            task = asyncio.get_running_loop().create_task(self.startup())
+        except RuntimeError:  # not inside the event loop
+            return
+        task.add_done_callback(self._task_ended)
+        self._recovery = task
 
     def _installer_command(self, unit: str, *args: str) -> list[str]:
         """`python -m sc1_updater.updater.installer ...` as a transient systemd unit of its own,
@@ -245,7 +304,7 @@ class UpdateReceiver:
                 sys.executable, "-m", "sc1_updater.updater.installer", *args]
 
     async def _install(self, package: Path) -> None:
-        code, out, err = await self._run(
+        code, out, err = await self._run_command(
             self._installer_command(INSTALLER_UNIT, "apply", "--package", str(package)), 30)
         if code != 0:
             log.error("update_installer_not_started", output=(out + err).strip()[-200:])
@@ -288,20 +347,20 @@ class UpdateReceiver:
             return
         package = layout.stage_dir / PACKAGE_NAME
         for unit in (INSTALLER_UNIT, RECOVERY_UNIT):
-            if (await self._run(["systemctl", "is-active", "--quiet", unit], 10))[0] == 0:
+            if (await self._run_command(["systemctl", "is-active", "--quiet", unit], 10))[0] == 0:
                 # This service restarted on its own while the installer (or a recovery) was working.
                 self._state = "installing"
-                self._watcher = asyncio.get_running_loop().create_task(self._watch(package))
+                self._spawn(self._watch(package))
                 return
         log.warning("update_interrupted", note="putting the previous version back")
-        code, out, err = await self._run(self._installer_command(RECOVERY_UNIT, "recover"), 30)
+        code, out, err = await self._run_command(self._installer_command(RECOVERY_UNIT, "recover"), 30)
         if code != 0:
             log.error("update_recovery_not_started", output=(out + err).strip()[-200:])
             self._state, self._error = "failed", "recovery_failed"
             self._detail = (out + err).strip()[-120:] or None
             return
         self._state = "installing"
-        self._watcher = asyncio.get_running_loop().create_task(self._watch(package))
+        self._spawn(self._watch(package))
 
     # ------------------------------------------------------------------ housekeeping
 

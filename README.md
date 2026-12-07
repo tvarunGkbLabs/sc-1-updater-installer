@@ -47,7 +47,10 @@ bash ~/aav-updater-<commit>/install.sh [--hotspot always|fallback|off]
 Takes about a minute. It checks everything first and stops without changing anything if the unit has no
 Bluetooth adapter, if Python cannot make a virtual environment, or if the bundle is incomplete. It never
 touches the controller (`.env`, `data/`, `.venv`, code): a new SC-1 has no controller code, and the phone
-installs it. Run it again to put a newer updater on; the previous one is put back if that fails.
+installs it. The unit must already have the controller's folder with `.venv/` and `data/`, and the
+`authenticav-controller` service (docs/SC1-Update.md, "What the unit must have"): the script prints at
+its end whether it does, and an update from the phone is refused until it does. Run it again to put a
+newer updater on; the previous one is put back if that fails.
 
 `--hotspot off` also brings the unit's own Wi-Fi hotspot down and keeps it down (do not use it over the
 hotspot's own Wi-Fi). The mode is kept in `/etc/sc1-updater.env`.
@@ -56,8 +59,9 @@ hotspot's own Wi-Fi). The mode is kept in `/etc/sc1-updater.env`.
 
 1. Make a signed package from a commit of the controller repository (docs/SC1-Update.md).
 2. Put it in the app (`assets/updates/sc1-update.zip`, then build the app) or pick it from the phone.
-3. App: Utilities, SC-1 software update (or "Update SC-1 Software" on the "No SC-1 found" page after
-   login: it needs only Bluetooth). Connect to the SC-1, enter its setup code if it has one, tap Update.
+3. App: Utilities, SC-1 software update (also the "Update SC-1 (Bluetooth)" button of the banner that
+   shows when the phone is on no SC-1's Wi-Fi: it needs only Bluetooth). Connect to the SC-1, enter its
+   setup code if it has one, tap Update.
 
 The app shows "Update successful", "Already up to date" (the SC-1 runs this version) or "Update failed,
 previous version restored".

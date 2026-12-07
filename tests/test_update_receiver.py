@@ -36,6 +36,7 @@ class Unit:
         )
         self.commands: list[list[str]] = []
         self.runner_answer = (0, "", "")
+        self.run_raises: Exception | None = None  # a command that cannot run, or does not answer in time
         self.answers: dict[str, tuple[int, str, str]] = {}  # by a word of the command, else runner_answer
         self.devices: list[str] = []
         self.refuse_device: Exception | None = None
@@ -54,6 +55,8 @@ class Unit:
 
     async def run(self, argv, timeout):
         self.commands.append(argv)
+        if self.run_raises:
+            raise self.run_raises
         for word, answer in self.answers.items():
             if word in argv:
                 return answer
@@ -137,6 +140,19 @@ def test_the_setup_code_gate_applies_to_begin_and_to_data(unit):
         unit.receiver.data(frame(0, b"x"), "stranger")
 
     assert unit.status["state"] == "idle" and unit.devices == ["stranger", "stranger"]
+
+
+def test_a_phone_that_loses_its_authorization_mid_transfer_is_told_so(unit):
+    # Frames are written without a response, so a refused frame was silent: the phone waited for
+    # "received" to move, five times, and then gave up with a timeout. It now reads the reason.
+    unit.receiver.control(begin(), "phone")
+    unit.send(0, DATA[:512])
+    unit.refuse_device = NotAuthorized("write the setup code first")
+
+    unit.send(512, DATA[512:1024])  # does not raise: nothing could catch it
+
+    assert (unit.status["state"], unit.status["error"]) == ("failed", "not_authorized")
+    assert not (unit.layout.stage_dir / "update.zip.part").exists()
 
 
 @pytest.mark.parametrize("raw", [
@@ -392,6 +408,102 @@ async def test_any_other_start_failure_is_a_failed_install(unit):
     await until(lambda: unit.status["state"] == "failed")
 
     assert unit.status["error"] == "install_failed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [asyncio.TimeoutError(), FileNotFoundError("systemd-run")])
+async def test_a_hand_over_that_raises_is_a_failure_and_not_a_receiver_stuck_on_busy(unit, error):
+    # run_command raises when systemd-run takes over 30 s, or is not there. That used to end the
+    # background task quietly: the state stayed "verifying", update.zip stayed in RAM, and every
+    # later begin was answered "busy" until the service was restarted.
+    unit.run_raises = error
+
+    await received_everything(unit)
+    await until(lambda: unit.status["state"] == "failed")
+
+    assert unit.status["error"] == "install_failed"
+    assert not (unit.layout.stage_dir / "update.zip").exists()
+    unit.run_raises = None
+    unit.receiver.control(begin(), "phone")  # a new try is allowed
+    assert unit.status["state"] == "receiving"
+
+
+@pytest.mark.asyncio
+async def test_a_watcher_that_breaks_is_reported_and_logged(unit, monkeypatch):
+    def broken(layout):
+        raise RuntimeError("the result file is unreadable in a way nobody foresaw")
+    monkeypatch.setattr(ur.inst, "read_result", broken)
+
+    await received_everything(unit)
+    await until(lambda: unit.status["state"] == "failed")
+
+    assert unit.status["error"] == "install_failed"
+
+
+@pytest.mark.asyncio
+async def test_a_marker_that_nothing_works_on_is_recovered_when_a_phone_asks(unit):
+    # The installer was killed (or its last write failed): the marker stays. The unit used to answer
+    # "busy" to every begin until the Bluetooth service was restarted.
+    unit.start_marker()
+    unit.answers[IS_ACTIVE] = NOT_ACTIVE
+
+    unit.receiver.control(begin(), "phone")
+
+    assert (unit.status["state"], unit.status["error"]) == ("failed", "busy")  # this begin is still refused
+    await until(lambda: any(c[:1] == ["systemd-run"] for c in unit.commands))
+    assert unit.commands[-1][-1] == "recover"
+    unit.layout.marker.unlink()  # what the recovery does
+    unit.write_result("rolled_back", target="1.1.0", version="1.0.0", error="interrupted")
+    await until(lambda: unit.status["state"] == "rolled_back")
+    unit.receiver.control(begin(), "phone")  # and now the phone's second try goes through
+    assert unit.status["state"] == "receiving"
+
+
+@pytest.mark.asyncio
+async def test_asking_again_does_not_start_a_second_recovery(unit):
+    unit.start_marker()
+    unit.answers[IS_ACTIVE] = NOT_ACTIVE
+
+    for _ in range(3):
+        unit.receiver.control(begin(), "phone")
+    await until(lambda: any(c[:1] == ["systemd-run"] for c in unit.commands))
+    await asyncio.sleep(0.05)
+
+    assert sum(1 for c in unit.commands if c[:1] == ["systemd-run"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_an_update_that_is_really_running_is_not_recovered_under_its_feet(unit):
+    await received_everything(unit)  # the installer was started, its watcher is working
+    unit.start_marker()
+    commands_before = len(unit.commands)
+
+    unit.receiver.control(begin(), "phone")
+    await asyncio.sleep(0.05)
+
+    assert unit.status["error"] == "busy"
+    assert not any(c[:1] == ["systemd-run"] for c in unit.commands[commands_before:])
+
+
+# --- what the phone can read of it -----------------------------------------------------------
+
+@pytest.mark.parametrize("detail", ["x" * 200, 'a "quoted" \\ path ' * 12, "é" * 120, "line\nbreak\r\n" * 20])
+def test_the_status_always_fits_one_notification(unit, detail):
+    # A notification holds the MTU minus 3 bytes; an iPhone settles on 185. A longer status is cut
+    # and the app cannot read the failure at all.
+    unit.write_result("rolled_back", target="1.1.0", version="1.0.0", error="health_check_failed", detail=detail)
+    raw = unit.receiver.status_bytes()
+
+    status = json.loads(raw)
+    assert len(raw) <= 180
+    assert (status["state"], status["error"], status["target"]) == ("rolled_back", "health_check_failed", "1.1.0")
+    assert "\n" not in (status["detail"] or "")
+
+
+def test_a_short_detail_is_kept_as_it_is(unit):
+    unit.write_result("failed", target="1.1.0", version="1.0.0", error="new_code_rejected", detail="missing: data/")
+
+    assert unit.status["detail"] == "missing: data/"
 
 
 @pytest.mark.asyncio

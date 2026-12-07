@@ -94,6 +94,10 @@ if [ ! -e "$SYSFS_BLUETOOTH/$ADAPTER" ]; then
   fail "this unit has no Bluetooth adapter ($ADAPTER). The updater receives software over Bluetooth; without a chip it cannot work. (A Compute Module without the wireless part has none.)"
 fi
 [ -d "$CONTROLLER_DIR" ] || fail "no controller folder at $CONTROLLER_DIR (use --controller-dir)"
+# The updater is moved aside in step 4: not while it is installing a controller (or after a power cut
+# left an update half done, which it finishes or undoes when it starts).
+[ ! -e "$STATE_DIR/update-in-progress.json" ] \
+  || fail "a controller update is running or was interrupted ($STATE_DIR/update-in-progress.json). Let it finish, or restart the updater (sudo systemctl restart sc1-updater) so it recovers, then run this again."
 SETTINGS="$CONTROLLER_DIR/.env"
 echo "bundle $COMMIT, Bluetooth adapter $ADAPTER, controller folder $CONTROLLER_DIR: ok"
 echo "Asking for the sudo password now, so a wrong one stops us before any change."
@@ -137,7 +141,12 @@ fi
 rm -rf "$STAGE/.venv"
 
 step "4/8 Put it in $UPDATER_DIR (owned by root: it runs as root)"
-sudo rm -rf "$UPDATER_DIR.previous"
+# A ".previous" left by an earlier run is the last updater that was seen working, if that run's new
+# updater never advertised (exit 3): keep it as ".older" until this run has proved itself in step 8.
+if [ -d "$UPDATER_DIR.previous" ]; then
+  sudo rm -rf "$UPDATER_DIR.older"
+  sudo mv "$UPDATER_DIR.previous" "$UPDATER_DIR.older"
+fi
 if [ -d "$UPDATER_DIR" ]; then
   sudo mv "$UPDATER_DIR" "$UPDATER_DIR.previous"
   PREVIOUS_KEPT=yes
@@ -169,9 +178,11 @@ if [ -n "$HOTSPOT_ARG" ]; then
   printf 'HOTSPOT_MODE=%s\n' "$HOTSPOT_ARG" | sudo tee -a "$ENV_FILE_ETC" > /dev/null
   echo "HOTSPOT_MODE=$HOTSPOT_ARG saved in $ENV_FILE_ETC"
 fi
+# In a sed replacement, \ & and the delimiter # are special: a folder name may hold them.
+sed_safe() { printf '%s' "$1" | sed -e 's/[\\&#]/\\&/g'; }
 for unit in sc1-updater.service authenticav-hotspot.service authenticav-wifi-reset.service authenticav-wifi-reset.path; do
-  sed -e "s#@UPDATER_DIR@#$UPDATER_DIR#g" -e "s#@CONTROLLER_DIR@#$CONTROLLER_DIR#g" "$STAGE/install/$unit" \
-    | sudo tee "$UNIT_DIR/$unit" > /dev/null
+  sed -e "s#@UPDATER_DIR@#$(sed_safe "$UPDATER_DIR")#g" -e "s#@CONTROLLER_DIR@#$(sed_safe "$CONTROLLER_DIR")#g" \
+    "$STAGE/install/$unit" | sudo tee "$UNIT_DIR/$unit" > /dev/null
 done
 sudo systemctl daemon-reload
 
@@ -232,6 +243,17 @@ if [ -e "$CONTROLLER_DIR/app" ]; then
 else
   echo "no controller code yet (a new SC-1): send it from the phone"
 fi
+# A package is only the controller's code. What it runs on comes with the unit, and without it the
+# phone's update is refused (controller_not_prepared) before anything is changed.
+lacking=""
+[ -x "$CONTROLLER_DIR/.venv/bin/python" ] || lacking="$lacking .venv"
+[ -d "$CONTROLLER_DIR/data" ] || lacking="$lacking data/"
+systemctl cat authenticav-controller >/dev/null 2>&1 || lacking="$lacking authenticav-controller.service"
+if [ -n "$lacking" ]; then
+  echo "ATTENTION: a controller update from the phone will be refused until this unit has:$lacking"
+else
+  echo "the controller's Python, data/ and service are there: ready for an update from the phone"
+fi
 
 if [ "$KEEPER" = yes ]; then
   waited=0
@@ -249,9 +271,10 @@ if [ "$UPDATER_OK" != yes ]; then
   echo
   echo "ATTENTION: the updater is installed but does not advertise yet. Its log:  journalctl -u sc1-updater -n 40 --no-pager"
   [ "$PREVIOUS_KEPT" = yes ] && echo "The previous updater is kept at $UPDATER_DIR.previous"
+  [ -d "$UPDATER_DIR.older" ] && echo "An older one that worked is kept at $UPDATER_DIR.older"
   exit 3
 fi
-sudo rm -rf "$UPDATER_DIR.previous" "$STAGE"
+sudo rm -rf "$UPDATER_DIR.previous" "$UPDATER_DIR.older" "$STAGE"
 echo
 echo "DONE. Updater $COMMIT is installed at $UPDATER_DIR and advertises over Bluetooth."
 echo "Undo:  sudo systemctl disable --now sc1-updater authenticav-hotspot authenticav-wifi-reset.path && sudo rm -rf $UPDATER_DIR"
